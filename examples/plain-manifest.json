@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "sequence": 1,
+  "issued_at": "2026-08-09T00:00:00Z",
+  "expires_at": null,
+  "policy": {
+    "schema_version": 1,
+    "revision": "plain-file-example-1",
+    "repository": {
+      "mode": {
+        "value": "append_only",
+        "locked": true
+      }
+    },
+    "schedule": {
+      "interval_hours": {
+        "value": 24,
+        "locked": false
+      }
+    }
+  }
+}

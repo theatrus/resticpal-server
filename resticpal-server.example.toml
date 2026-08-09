@@ -1,0 +1,30 @@
+listen = "127.0.0.1:8787"
+database_path = "data/resticpal-server.db"
+signing_key_env = "RESTICPAL_SERVER_SIGNING_KEY"
+# Generate token hashes with: resticpal-server hash-token
+# This deliberately unusable placeholder must be replaced before serving.
+admin_token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[devices]]
+id = "example-laptop"
+# This deliberately unusable placeholder must be replaced before serving.
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+policy_path = "policies/example-laptop.json"
+sequence = 1
+
+[[repositories]]
+id = "primary"
+url = "s3:https://s3.example.test/restic-backups"
+restic_path = "restic"
+# Required for safer retention of append-only client snapshots.
+keep_within = "90d"
+max_repack_size = "20G"
+
+[repositories.options]
+"s3.region" = "us-west-2"
+
+# Values name server environment variables; secret values never enter this file.
+[repositories.secret_env]
+RESTIC_PASSWORD = "RESTICPAL_PRIMARY_RESTIC_PASSWORD"
+AWS_ACCESS_KEY_ID = "RESTICPAL_PRIMARY_AWS_ACCESS_KEY_ID"
+AWS_SECRET_ACCESS_KEY = "RESTICPAL_PRIMARY_AWS_SECRET_ACCESS_KEY"
