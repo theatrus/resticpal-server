@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://resticpal.example/schemas/enrollment-request-v1.json",
+  "title": "resticpal enrollment request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "device_public_key", "request_nonce", "hostname", "app_version", "architecture"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "device_public_key": { "type": "string", "minLength": 43, "maxLength": 43 },
+    "request_nonce": { "type": "string", "minLength": 43, "maxLength": 43 },
+    "hostname": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "app_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "architecture": { "type": "string", "minLength": 1, "maxLength": 32 }
+  }
+}

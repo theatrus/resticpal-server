@@ -3,6 +3,8 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use chrono::DateTime;
+use chrono::Utc;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -12,11 +14,14 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub listen: SocketAddr,
+    pub public_base_url: Option<String>,
     pub database_path: PathBuf,
     pub signing_key_env: String,
     pub admin_token_sha256: String,
     #[serde(default)]
     pub devices: Vec<DeviceConfig>,
+    #[serde(default)]
+    pub enrollments: Vec<EnrollmentConfig>,
     #[serde(default)]
     pub repositories: Vec<RepositoryConfig>,
 }
@@ -25,9 +30,21 @@ pub struct ServerConfig {
 #[serde(deny_unknown_fields)]
 pub struct DeviceConfig {
     pub id: String,
-    pub token_sha256: String,
+    #[serde(default)]
+    pub token_sha256: Option<String>,
     pub policy_path: PathBuf,
     pub sequence: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentConfig {
+    pub id: String,
+    pub device_id: String,
+    pub token_sha256: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub secret_env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -75,12 +92,35 @@ impl ServerConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         validate_env_name(&self.signing_key_env)?;
         validate_hash(&self.admin_token_sha256)?;
+        if let Some(base_url) = self.public_base_url.as_deref() {
+            validate_public_base_url(base_url)?;
+        }
         let mut device_ids = BTreeSet::new();
         for device in &self.devices {
             validate_id(&device.id)?;
-            validate_hash(&device.token_sha256)?;
+            if let Some(token_hash) = device.token_sha256.as_deref() {
+                validate_hash(token_hash)?;
+            }
             if device.sequence == 0 || !device_ids.insert(device.id.clone()) {
                 return Err(ConfigError::InvalidDevice);
+            }
+        }
+        let mut enrollment_ids = BTreeSet::new();
+        for enrollment in &self.enrollments {
+            validate_id(&enrollment.id)?;
+            validate_id(&enrollment.device_id)?;
+            validate_hash(&enrollment.token_sha256)?;
+            if !enrollment_ids.insert(enrollment.id.clone())
+                || !device_ids.contains(&enrollment.device_id)
+                || self.public_base_url.is_none()
+            {
+                return Err(ConfigError::InvalidEnrollment);
+            }
+            for (child_name, server_name) in &enrollment.secret_env {
+                if !allowed_secret_child_name(child_name) {
+                    return Err(ConfigError::InvalidSecretEnvironmentName);
+                }
+                validate_env_name(server_name)?;
             }
         }
         let mut repository_ids = BTreeSet::new();
@@ -124,6 +164,27 @@ impl ServerConfig {
         self.repositories
             .iter()
             .find(|repository| repository.id == id)
+    }
+
+    pub fn enrollment(&self, id: &str) -> Option<&EnrollmentConfig> {
+        self.enrollments
+            .iter()
+            .find(|enrollment| enrollment.id == id)
+    }
+}
+
+fn validate_public_base_url(value: &str) -> Result<(), ConfigError> {
+    let url = url::Url::parse(value).map_err(|_| ConfigError::InvalidPublicBaseUrl)?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+    if url.cannot_be_a_base()
+        || !url.path().ends_with('/')
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || (url.scheme() != "https" && !(url.scheme() == "http" && local))
+    {
+        Err(ConfigError::InvalidPublicBaseUrl)
+    } else {
+        Ok(())
     }
 }
 
@@ -228,6 +289,10 @@ pub enum ConfigError {
     InvalidSecretEnvironmentName,
     #[error("configuration contains a duplicate or invalid device")]
     InvalidDevice,
+    #[error("configuration contains a duplicate, incomplete, or invalid enrollment")]
+    InvalidEnrollment,
+    #[error("public_base_url must be an HTTPS base URL (HTTP is allowed only on loopback)")]
+    InvalidPublicBaseUrl,
     #[error("configuration contains a duplicate or invalid repository")]
     InvalidRepository,
     #[error(transparent)]
@@ -248,5 +313,15 @@ mod tests {
         assert!(!valid_option_name("--password-file"));
         assert!(allowed_secret_child_name("RESTIC_PASSWORD"));
         assert!(!allowed_secret_child_name("PATH"));
+    }
+
+    #[test]
+    fn checked_in_example_includes_a_bounded_enrollment() {
+        let config = ServerConfig::load(Path::new("resticpal-server.example.toml"))
+            .expect("example configuration");
+        assert_eq!(config.devices.len(), 1);
+        assert_eq!(config.enrollments.len(), 1);
+        assert_eq!(config.enrollments[0].device_id, config.devices[0].id);
+        assert!(config.devices[0].token_sha256.is_none());
     }
 }

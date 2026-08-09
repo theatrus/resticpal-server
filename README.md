@@ -13,12 +13,13 @@ It is optional. A resticpal PC can run standalone or fetch an unsigned manifest 
 ## What this first slice does
 
 - Serves a fresh Ed25519-signed policy envelope for each authenticated device
+- Consumes time-limited, one-time enrollment URLs and seals new device tokens and repository credentials to an ephemeral X25519 exchange
 - Accepts bounded, privacy-limited status reports and keeps only the newest report per device in SQLite
 - Lets an administrator query current device status without exposing that API to clients
 - Queues one maintenance job per repository and reports its sanitized outcome
 - Runs an allowlisted `restic forget --keep-within … --prune` command with separate server-only credentials
 - Clears the child environment and maps only explicitly configured secret variables into restic
-- Stores device and administrator tokens only as SHA-256 digests in configuration
+- Stores device and administrator tokens only as SHA-256 digests in configuration or SQLite
 
 TLS is expected to terminate at a reverse proxy. Bind to loopback or a private interface unless an authenticated TLS proxy is in front of the service.
 
@@ -46,6 +47,14 @@ Replace every all-zero token hash in the example before starting the server; tho
 
 Each device policy file contains the same typed `ManagedPolicy` object consumed by resticpal. Increment that device's numeric `sequence` whenever policy changes; clients reject a lower sequence as a rollback.
 
+For an enrolled device, omit `devices.token_sha256` and add an `[[enrollments]]` record that points to it. Generate a separate random one-time token, store only its hash in configuration, then create the URL without putting that token in the process command line:
+
+```powershell
+'the matching one-time token' | cargo run -- bootstrap-url .\resticpal-server.local.toml example-laptop-setup-1
+```
+
+The printed URL keeps the token and pinned Ed25519 public key in its fragment. Paste it into resticpal Settings, or pass it to the MSI as the hidden `RESTICPAL_BOOTSTRAP_URL` property. Settings is preferred: a command-line MSI property can still appear in process listings or shell history even though Windows Installer suppresses the hidden property's value in its own log. A successful enrollment rotates the device bearer token, stores only its hash in SQLite, and permanently consumes that enrollment ID. During rotation, the previous token remains valid until the newly enrolled client successfully reports status, preventing a failed local commit from immediately locking out the device. Create a new enrollment ID for each later rotation.
+
 Repository secrets are indirect. For example:
 
 ```toml
@@ -66,6 +75,7 @@ cargo run -- serve .\resticpal-server.local.toml
 Available endpoints:
 
 - `GET /healthz`
+- `POST /v1/enroll/{enrollment_id}` — one-time bootstrap bearer token
 - `GET /v1/manifest/{device_id}` — device bearer token
 - `POST /v1/status` — device bearer token
 - `GET /v1/devices/{device_id}/status` — administrator bearer token
@@ -94,7 +104,9 @@ Exercise the real maintenance boundary against a disposable local restic reposit
 
 ## Security boundary
 
-This is an early alpha implementation. Put its configuration, signing seed, token source, SQLite database, restic cache, and repository credentials behind operating-system access controls. Do not expose the current cleartext listener directly to the internet. Device enrollment, key rotation, rate limits, audit retention, maintenance timeouts, and production service/container packaging remain upcoming work.
+This is an early alpha implementation. Put its configuration, signing seed, token source, SQLite database, restic cache, and repository credentials behind operating-system access controls. Do not expose the current cleartext listener directly to the internet. Rate limits, audit retention, maintenance timeouts, and production service/container packaging remain upcoming work.
+
+Enrollment responses are signed with the descriptor-pinned Ed25519 key and expire after ten minutes. Secret bundles use X25519, HKDF-SHA-256, and ChaCha20-Poly1305. Bootstrap tokens are accepted once, redirect following is disabled by the client, and non-loopback enrollment requires HTTPS.
 
 Status contracts intentionally exclude source paths, filenames, repository URLs, credentials, raw restic output, and full errors. Maintenance results stored through the API are stable codes rather than captured console output.
 

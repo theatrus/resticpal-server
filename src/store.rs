@@ -50,6 +50,19 @@ impl Store {
                  completed_at TEXT,
                  result_code TEXT
              );
+             CREATE TABLE IF NOT EXISTS consumed_enrollments (
+                 enrollment_id TEXT PRIMARY KEY,
+                 device_id TEXT NOT NULL,
+                 consumed_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS enrolled_devices (
+                 device_id TEXT PRIMARY KEY,
+                 token_sha256 TEXT NOT NULL CHECK(length(token_sha256) = 64),
+                 previous_token_sha256 TEXT CHECK(previous_token_sha256 IS NULL OR length(previous_token_sha256) = 64),
+                 device_public_key TEXT NOT NULL,
+                 metadata_json TEXT NOT NULL CHECK(length(metadata_json) <= 4096),
+                 enrolled_at TEXT NOT NULL
+             );
              CREATE UNIQUE INDEX IF NOT EXISTS one_running_job_per_repository
              ON maintenance_jobs(repository_id)
              WHERE state IN ('queued', 'running');",
@@ -92,6 +105,74 @@ impl Store {
         document
             .map(|document| serde_json::from_str(&document).map_err(StoreError::from))
             .transpose()
+    }
+
+    pub fn consume_enrollment(
+        &self,
+        enrollment_id: &str,
+        device_id: &str,
+        token_sha256: &str,
+        device_public_key: &str,
+        metadata: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let metadata_json = serde_json::to_string(metadata)?;
+        if metadata_json.len() > 4096 {
+            return Err(StoreError::EnrollmentMetadataTooLarge);
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let inserted = transaction.execute(
+            "INSERT OR IGNORE INTO consumed_enrollments(enrollment_id, device_id, consumed_at)
+             VALUES (?1, ?2, ?3)",
+            params![enrollment_id, device_id, Utc::now().to_rfc3339()],
+        )?;
+        if inserted != 1 {
+            return Err(StoreError::EnrollmentAlreadyConsumed);
+        }
+        transaction.execute(
+            "INSERT INTO enrolled_devices(device_id, token_sha256, device_public_key, metadata_json, enrolled_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(device_id) DO UPDATE SET
+                previous_token_sha256 = enrolled_devices.token_sha256,
+                token_sha256 = excluded.token_sha256,
+                device_public_key = excluded.device_public_key,
+                metadata_json = excluded.metadata_json,
+                enrolled_at = excluded.enrolled_at",
+            params![
+                device_id,
+                token_sha256,
+                device_public_key,
+                metadata_json,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn enrolled_token_hashes(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
+        Ok(self
+            .connection()?
+            .query_row(
+                "SELECT token_sha256, previous_token_sha256
+                 FROM enrolled_devices WHERE device_id = ?1",
+                [device_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn confirm_enrolled_token(&self, device_id: &str) -> Result<(), StoreError> {
+        self.connection()?.execute(
+            "UPDATE enrolled_devices
+             SET previous_token_sha256 = NULL
+             WHERE device_id = ?1",
+            [device_id],
+        )?;
+        Ok(())
     }
 
     pub fn create_maintenance_job(&self, repository_id: &str) -> Result<i64, StoreError> {
@@ -187,6 +268,10 @@ pub enum StoreError {
     StatusTooLarge,
     #[error("a maintenance job is already active for this repository")]
     MaintenanceAlreadyActive,
+    #[error("the one-time enrollment has already been consumed")]
+    EnrollmentAlreadyConsumed,
+    #[error("enrollment metadata exceeds the storage limit")]
+    EnrollmentMetadataTooLarge,
     #[error("database contains an invalid timestamp")]
     InvalidStoredTimestamp,
     #[error(transparent)]
@@ -262,6 +347,50 @@ mod tests {
                 .expect("job")
                 .state,
             "succeeded"
+        );
+    }
+
+    #[test]
+    fn token_rotation_keeps_the_previous_token_until_the_new_client_confirms() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(temporary.path().join("state.db")).expect("store");
+        let metadata = serde_json::json!({"hostname": "LAPTOP"});
+        store
+            .consume_enrollment(
+                "setup-1",
+                "laptop-1",
+                "a".repeat(64).as_str(),
+                "key-1",
+                &metadata,
+            )
+            .expect("first enrollment");
+        store
+            .consume_enrollment(
+                "setup-2",
+                "laptop-1",
+                "b".repeat(64).as_str(),
+                "key-2",
+                &metadata,
+            )
+            .expect("rotated enrollment");
+
+        let hashes = store
+            .enrolled_token_hashes("laptop-1")
+            .expect("load hashes")
+            .expect("enrolled device");
+        assert_eq!(hashes.0, "b".repeat(64));
+        assert_eq!(hashes.1.as_deref(), Some("a".repeat(64).as_str()));
+
+        store
+            .confirm_enrolled_token("laptop-1")
+            .expect("confirm token");
+        assert_eq!(
+            store
+                .enrolled_token_hashes("laptop-1")
+                .expect("load hashes")
+                .expect("enrolled device")
+                .1,
+            None
         );
     }
 }

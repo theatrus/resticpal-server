@@ -1,4 +1,5 @@
 listen = "127.0.0.1:8787"
+public_base_url = "https://backup.example.test/"
 database_path = "data/resticpal-server.db"
 signing_key_env = "RESTICPAL_SERVER_SIGNING_KEY"
 # Generate token hashes with: resticpal-server hash-token
@@ -7,10 +8,20 @@ admin_token_sha256 = "0000000000000000000000000000000000000000000000000000000000
 
 [[devices]]
 id = "example-laptop"
-# This deliberately unusable placeholder must be replaced before serving.
-token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 policy_path = "policies/example-laptop.json"
 sequence = 1
+
+[[enrollments]]
+id = "example-laptop-setup-1"
+device_id = "example-laptop"
+# Hash of a separate, time-limited, one-time bootstrap token.
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+expires_at = "2026-08-10T00:00:00Z"
+
+[enrollments.secret_env]
+RESTIC_PASSWORD = "RESTICPAL_PRIMARY_RESTIC_PASSWORD"
+AWS_ACCESS_KEY_ID = "RESTICPAL_PRIMARY_AWS_ACCESS_KEY_ID"
+AWS_SECRET_ACCESS_KEY = "RESTICPAL_PRIMARY_AWS_SECRET_ACCESS_KEY"
 
 [[repositories]]
 id = "primary"

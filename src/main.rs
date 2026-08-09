@@ -19,7 +19,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use config::ServerConfig;
-use contracts::{DeviceStatusReport, sign_policy};
+use contracts::{DeviceStatusReport, EnrollmentRequest, create_enrollment, sign_policy};
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -86,6 +86,11 @@ async fn run() -> Result<(), ServerError> {
                 Err(ServerError::MaintenanceFailed)
             }
         }
+        Some("bootstrap-url") => {
+            let config_path = argument_path(&arguments, 1)?;
+            let enrollment_id = arguments.get(2).ok_or(ServerError::Usage)?;
+            print_bootstrap_url(config_path, enrollment_id)
+        }
         Some("serve") | None => {
             let config_path = if !arguments.is_empty() {
                 argument_path(&arguments, 1)?
@@ -126,6 +131,7 @@ async fn serve(config_path: &Path) -> Result<(), ServerError> {
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/v1/enroll/{enrollment_id}", post(enroll))
         .route("/v1/manifest/{device_id}", get(manifest))
         .route("/v1/status", post(record_status))
         .route("/v1/devices/{device_id}/status", get(device_status))
@@ -142,13 +148,96 @@ async fn health() -> Json<Value> {
     Json(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}))
 }
 
+async fn enroll(
+    State(state): State<AppState>,
+    AxumPath(enrollment_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<EnrollmentRequest>,
+) -> Result<Json<contracts::SignedEnrollmentEnvelope>, ApiError> {
+    let enrollment = state
+        .config
+        .enrollment(&enrollment_id)
+        .cloned()
+        .ok_or(ApiError::NotFound)?;
+    if enrollment
+        .expires_at
+        .is_some_and(|expiry| expiry < Utc::now())
+    {
+        return Err(ApiError::Gone);
+    }
+    if !auth::bearer_matches(&headers, &enrollment.token_sha256) {
+        return Err(ApiError::Unauthorized);
+    }
+    request.validate()?;
+    let device = state
+        .config
+        .device(&enrollment.device_id)
+        .ok_or(ApiError::NotFound)?;
+    let policy = read_json_bounded(&device.policy_path, MAX_POLICY_BYTES)?;
+    let manifest = sign_policy(
+        policy,
+        device.sequence,
+        "server-primary",
+        &state.signing_key,
+        Utc::now(),
+    )?;
+    let (manifest_url, status_url) = management_urls(&state.config, &device.id)?;
+    let mut token_bytes = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(token_bytes.as_mut()).map_err(|_| ApiError::Random)?;
+    let status_token = Zeroizing::new(URL_SAFE_NO_PAD.encode(*token_bytes));
+    let repository_secrets = enrollment
+        .secret_env
+        .iter()
+        .map(|(child_name, server_name)| {
+            env::var(server_name)
+                .map(|value| (child_name.clone(), value))
+                .map_err(|_| ApiError::MissingEnrollmentSecret)
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
+    let response = create_enrollment(
+        &request,
+        &device.id,
+        manifest_url,
+        status_url,
+        manifest,
+        &status_token,
+        repository_secrets,
+        &state.signing_key,
+        Utc::now(),
+    )?;
+    let token_hash = auth::token_sha256(status_token.as_bytes());
+    let metadata = json!({
+        "hostname": request.hostname,
+        "app_version": request.app_version,
+        "architecture": request.architecture
+    });
+    let store = state.store.clone();
+    let device_id = device.id.clone();
+    let device_public_key = request.device_public_key.clone();
+    tokio::task::spawn_blocking(move || {
+        store.consume_enrollment(
+            &enrollment_id,
+            &device_id,
+            &token_hash,
+            &device_public_key,
+            &metadata,
+        )
+    })
+    .await?
+    .map_err(|error| match error {
+        store::StoreError::EnrollmentAlreadyConsumed => ApiError::Gone,
+        error => ApiError::Store(error),
+    })?;
+    Ok(Json(response))
+}
+
 async fn manifest(
     State(state): State<AppState>,
     AxumPath(device_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Json<contracts::SignedManifestEnvelope>, ApiError> {
     let device = state.config.device(&device_id).ok_or(ApiError::NotFound)?;
-    if !auth::bearer_matches(&headers, &device.token_sha256) {
+    if authorize_device(&state, &headers, &device_id)?.is_none() {
         return Err(ApiError::Unauthorized);
     }
     let policy = read_json_bounded(&device.policy_path, MAX_POLICY_BYTES)?;
@@ -168,15 +257,20 @@ async fn record_status(
     Json(report): Json<DeviceStatusReport>,
 ) -> Result<StatusCode, ApiError> {
     report.validate()?;
-    let device = state
-        .config
-        .device(&report.device_id)
-        .ok_or(ApiError::Unauthorized)?;
-    if !auth::bearer_matches(&headers, &device.token_sha256) {
+    let authorization = authorize_device(&state, &headers, &report.device_id)?;
+    if authorization.is_none() {
         return Err(ApiError::Unauthorized);
     }
     let store = state.store.clone();
-    tokio::task::spawn_blocking(move || store.record_status(&report)).await??;
+    let confirm_new_token = authorization == Some(DeviceAuthorization::EnrolledCurrent);
+    tokio::task::spawn_blocking(move || {
+        store.record_status(&report)?;
+        if confirm_new_token {
+            store.confirm_enrolled_token(&report.device_id)?;
+        }
+        Ok::<(), store::StoreError>(())
+    })
+    .await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -251,6 +345,91 @@ fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> 
     }
 }
 
+fn authorize_device(
+    state: &AppState,
+    headers: &HeaderMap,
+    device_id: &str,
+) -> Result<Option<DeviceAuthorization>, ApiError> {
+    let device = state
+        .config
+        .device(device_id)
+        .ok_or(ApiError::Unauthorized)?;
+    if device
+        .token_sha256
+        .as_deref()
+        .is_some_and(|hash| auth::bearer_matches(headers, hash))
+    {
+        return Ok(Some(DeviceAuthorization::Static));
+    }
+    let Some((current, previous)) = state.store.enrolled_token_hashes(device_id)? else {
+        return Ok(None);
+    };
+    if auth::bearer_matches(headers, &current) {
+        Ok(Some(DeviceAuthorization::EnrolledCurrent))
+    } else if previous
+        .as_deref()
+        .is_some_and(|hash| auth::bearer_matches(headers, hash))
+    {
+        Ok(Some(DeviceAuthorization::EnrolledPrevious))
+    } else {
+        Ok(None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceAuthorization {
+    Static,
+    EnrolledCurrent,
+    EnrolledPrevious,
+}
+
+fn management_urls(config: &ServerConfig, device_id: &str) -> Result<(String, String), ApiError> {
+    let base = config
+        .public_base_url
+        .as_deref()
+        .ok_or(ApiError::MissingPublicBaseUrl)?;
+    let base = url::Url::parse(base).map_err(|_| ApiError::MissingPublicBaseUrl)?;
+    let manifest = base
+        .join(&format!("v1/manifest/{device_id}"))
+        .map_err(|_| ApiError::MissingPublicBaseUrl)?;
+    let status = base
+        .join("v1/status")
+        .map_err(|_| ApiError::MissingPublicBaseUrl)?;
+    Ok((manifest.to_string(), status.to_string()))
+}
+
+fn print_bootstrap_url(config_path: &Path, enrollment_id: &str) -> Result<(), ServerError> {
+    let config = ServerConfig::load(config_path)?;
+    let enrollment = config
+        .enrollment(enrollment_id)
+        .ok_or(ServerError::EnrollmentNotFound)?;
+    let mut token = Zeroizing::new(String::new());
+    io::stdin().read_line(&mut token)?;
+    let token = token.trim_end_matches(['\r', '\n']);
+    if token.is_empty() || auth::token_sha256(token.as_bytes()) != enrollment.token_sha256 {
+        return Err(ServerError::InvalidEnrollmentToken);
+    }
+    let signing_key = load_signing_key(&config.signing_key_env)?;
+    let mut url = url::Url::parse(
+        config
+            .public_base_url
+            .as_deref()
+            .ok_or(ServerError::MissingPublicBaseUrl)?,
+    )?;
+    url = url.join(&format!("v1/enroll/{enrollment_id}"))?;
+    let fragment = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("token", token)
+        .append_pair(
+            "key",
+            &URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes()),
+        )
+        .append_pair("key_id", "server-primary")
+        .finish();
+    url.set_fragment(Some(&fragment));
+    println!("{url}");
+    Ok(())
+}
+
 fn load_signing_key(environment_name: &str) -> Result<SigningKey, ServerError> {
     let encoded =
         Zeroizing::new(env::var(environment_name).map_err(|_| ServerError::MissingSigningKey)?);
@@ -297,8 +476,16 @@ enum ApiError {
     NotFound,
     #[error("a maintenance job is already active")]
     Conflict,
+    #[error("enrollment is expired or already consumed")]
+    Gone,
     #[error("payload exceeds the size limit")]
     PayloadTooLarge,
+    #[error("public management URL is unavailable")]
+    MissingPublicBaseUrl,
+    #[error("an enrollment secret environment variable is missing")]
+    MissingEnrollmentSecret,
+    #[error("operating-system random number generation failed")]
+    Random,
     #[error(transparent)]
     Contract(#[from] contracts::ContractError),
     #[error(transparent)]
@@ -323,9 +510,15 @@ impl IntoResponse for ApiError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict => StatusCode::CONFLICT,
+            Self::Gone => StatusCode::GONE,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Contract(_) | Self::Json(_) => StatusCode::BAD_REQUEST,
-            Self::Store(_) | Self::Io(_) | Self::Join => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Store(_)
+            | Self::Io(_)
+            | Self::Join
+            | Self::MissingPublicBaseUrl
+            | Self::MissingEnrollmentSecret
+            | Self::Random => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, Json(json!({"error": status.as_u16()}))).into_response()
     }
@@ -334,11 +527,17 @@ impl IntoResponse for ApiError {
 #[derive(Debug, Error)]
 enum ServerError {
     #[error(
-        "usage: resticpal-server [serve <config> | maintain <config> <repository> | hash-token | keygen]"
+        "usage: resticpal-server [serve <config> | maintain <config> <repository> | bootstrap-url <config> <enrollment> | hash-token | keygen]"
     )]
     Usage,
     #[error("token input cannot be empty")]
     EmptyToken,
+    #[error("enrollment was not found")]
+    EnrollmentNotFound,
+    #[error("bootstrap token does not match the configured enrollment hash")]
+    InvalidEnrollmentToken,
+    #[error("public_base_url is required for bootstrap URLs")]
+    MissingPublicBaseUrl,
     #[error("configured signing-key environment variable is missing")]
     MissingSigningKey,
     #[error("configured signing key is not a 32-byte base64url seed")]
@@ -357,6 +556,8 @@ enum ServerError {
     Io(#[from] io::Error),
     #[error("operating-system random number generation failed")]
     Random,
+    #[error(transparent)]
+    Url(#[from] url::ParseError),
 }
 
 #[cfg(test)]
@@ -364,8 +565,14 @@ mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, header};
-    use config::DeviceConfig;
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+    use config::{DeviceConfig, EnrollmentConfig};
+    use ed25519_dalek::{Signature, VerifyingKey};
+    use hkdf::Hkdf;
+    use sha2::Sha256;
     use tower::ServiceExt;
+    use x25519_dalek::{PublicKey, StaticSecret};
 
     #[tokio::test]
     async fn signed_manifest_and_status_round_trip_through_the_api() {
@@ -375,15 +582,17 @@ mod tests {
             .expect("write policy");
         let config = ServerConfig {
             listen: "127.0.0.1:0".parse().expect("listen address"),
+            public_base_url: Some("http://127.0.0.1:9999/".to_owned()),
             database_path: temporary.path().join("state.db"),
             signing_key_env: "TEST_SIGNING_KEY".to_owned(),
             admin_token_sha256: auth::token_sha256(b"admin-token"),
             devices: vec![DeviceConfig {
                 id: "laptop-1".to_owned(),
-                token_sha256: auth::token_sha256(b"device-token"),
+                token_sha256: Some(auth::token_sha256(b"device-token")),
                 policy_path,
                 sequence: 7,
             }],
+            enrollments: Vec::new(),
             repositories: Vec::new(),
         };
         let app = build_router(AppState {
@@ -464,5 +673,186 @@ mod tests {
         )
         .expect("stored status");
         assert_eq!(stored["hostname"], "E2E-LAPTOP");
+    }
+
+    #[tokio::test]
+    async fn one_time_enrollment_seals_a_device_token_and_activates_authentication() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let policy_path = temporary.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            br#"{"schema_version":1,"revision":"enrolled-1"}"#,
+        )
+        .expect("write policy");
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().expect("listen address"),
+            public_base_url: Some("http://127.0.0.1:9999/".to_owned()),
+            database_path: temporary.path().join("state.db"),
+            signing_key_env: "TEST_SIGNING_KEY".to_owned(),
+            admin_token_sha256: auth::token_sha256(b"admin-token"),
+            devices: vec![DeviceConfig {
+                id: "new-laptop".to_owned(),
+                token_sha256: None,
+                policy_path,
+                sequence: 3,
+            }],
+            enrollments: vec![EnrollmentConfig {
+                id: "setup-1".to_owned(),
+                device_id: "new-laptop".to_owned(),
+                token_sha256: auth::token_sha256(b"one-time-token"),
+                expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+                secret_env: Default::default(),
+            }],
+            repositories: Vec::new(),
+        };
+        let signing_key = SigningKey::from_bytes(&[17_u8; 32]);
+        let app = build_router(AppState {
+            store: Store::open(&config.database_path).expect("store"),
+            config: Arc::new(config),
+            signing_key: Arc::new(signing_key.clone()),
+        });
+        let device_private = StaticSecret::from([23_u8; 32]);
+        let device_public = PublicKey::from(&device_private);
+        let request_nonce = [29_u8; 32];
+        let request_body = contracts::EnrollmentRequest {
+            schema_version: contracts::SCHEMA_VERSION,
+            device_public_key: URL_SAFE_NO_PAD.encode(device_public.as_bytes()),
+            request_nonce: URL_SAFE_NO_PAD.encode(request_nonce),
+            hostname: "NEW-LAPTOP".to_owned(),
+            app_version: "0.1.0".to_owned(),
+            architecture: "x86_64".to_owned(),
+        };
+
+        let enrollment_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/enroll/setup-1")
+                    .header(header::AUTHORIZATION, "Bearer one-time-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&request_body).expect("request body"),
+                    ))
+                    .expect("enrollment request"),
+            )
+            .await
+            .expect("enrollment response");
+        assert_eq!(enrollment_response.status(), StatusCode::OK);
+        let envelope: contracts::SignedEnrollmentEnvelope = serde_json::from_slice(
+            &to_bytes(enrollment_response.into_body(), 2 * 1024 * 1024)
+                .await
+                .expect("enrollment body"),
+        )
+        .expect("enrollment envelope");
+        let payload_bytes = URL_SAFE_NO_PAD
+            .decode(envelope.payload)
+            .expect("payload encoding");
+        VerifyingKey::from_bytes(&signing_key.verifying_key().to_bytes())
+            .expect("verifying key")
+            .verify_strict(
+                &payload_bytes,
+                &Signature::from_bytes(
+                    &URL_SAFE_NO_PAD
+                        .decode(envelope.signature)
+                        .expect("signature encoding")
+                        .try_into()
+                        .expect("signature length"),
+                ),
+            )
+            .expect("signed response");
+        let payload: contracts::EnrollmentPayload =
+            serde_json::from_slice(&payload_bytes).expect("enrollment payload");
+        assert_eq!(payload.request_nonce, URL_SAFE_NO_PAD.encode(request_nonce));
+        let ephemeral_bytes: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(payload.secrets.ephemeral_public_key)
+            .expect("ephemeral encoding")
+            .try_into()
+            .expect("ephemeral length");
+        let ephemeral = PublicKey::from(ephemeral_bytes);
+        let salt: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(payload.secrets.salt)
+            .expect("salt encoding")
+            .try_into()
+            .expect("salt length");
+        let nonce: [u8; 12] = URL_SAFE_NO_PAD
+            .decode(payload.secrets.nonce)
+            .expect("nonce encoding")
+            .try_into()
+            .expect("nonce length");
+        let mut key = [0_u8; 32];
+        Hkdf::<Sha256>::new(
+            Some(&salt),
+            device_private.diffie_hellman(&ephemeral).as_bytes(),
+        )
+        .expand(b"resticpal enrollment secret bundle v1", &mut key)
+        .expect("key derivation");
+        let plaintext = ChaCha20Poly1305::new((&key).into())
+            .decrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &URL_SAFE_NO_PAD
+                        .decode(payload.secrets.ciphertext)
+                        .expect("ciphertext encoding"),
+                    aad: b"new-laptop",
+                },
+            )
+            .expect("decrypt secret bundle");
+        let secrets: contracts::EnrollmentSecretBundle =
+            serde_json::from_slice(&plaintext).expect("secret bundle");
+        assert!(!secrets.status_token.is_empty());
+
+        let now = Utc::now();
+        let report = json!({
+            "schema_version": 1,
+            "device_id": "new-laptop",
+            "hostname": "NEW-LAPTOP",
+            "app_version": "0.1.0",
+            "architecture": "x86_64",
+            "reported_at": now,
+            "status": {
+                "state": {"state": "idle"},
+                "state_since": now,
+                "last_attempt": null,
+                "last_success": null,
+                "next_deadline": null,
+                "repository_display_name": null,
+                "repository_mode": "append_only",
+                "managed_revision": "enrolled-1"
+            }
+        });
+        let status_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/status")
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", secrets.status_token),
+                    )
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&report).expect("report")))
+                    .expect("status request"),
+            )
+            .await
+            .expect("status response");
+        assert_eq!(status_response.status(), StatusCode::NO_CONTENT);
+
+        let replay = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/enroll/setup-1")
+                    .header(header::AUTHORIZATION, "Bearer one-time-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&request_body).expect("request body"),
+                    ))
+                    .expect("replay request"),
+            )
+            .await
+            .expect("replay response");
+        assert_eq!(replay.status(), StatusCode::GONE);
     }
 }
