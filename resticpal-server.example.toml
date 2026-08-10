@@ -30,6 +30,9 @@ restic_path = "restic"
 # Required for safer retention of append-only client snapshots.
 keep_within = "90d"
 max_repack_size = "20G"
+# Wall-clock limit for a maintenance run; a hung restic is killed and the job
+# recorded as timed out. Bounds: 60..=86400 seconds. Defaults to 6 hours.
+maintenance_timeout_seconds = 21600
 
 [repositories.options]
 "s3.region" = "us-west-2"

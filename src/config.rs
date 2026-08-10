@@ -57,6 +57,8 @@ pub struct RepositoryConfig {
     pub keep_within: String,
     #[serde(default)]
     pub max_repack_size: Option<String>,
+    #[serde(default = "default_maintenance_timeout_seconds")]
+    pub maintenance_timeout_seconds: u64,
     #[serde(default)]
     pub options: BTreeMap<String, String>,
     #[serde(default)]
@@ -65,6 +67,13 @@ pub struct RepositoryConfig {
 
 fn default_restic_path() -> PathBuf {
     PathBuf::from("restic")
+}
+
+const MIN_MAINTENANCE_TIMEOUT_SECONDS: u64 = 60;
+const MAX_MAINTENANCE_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
+
+fn default_maintenance_timeout_seconds() -> u64 {
+    6 * 60 * 60
 }
 
 impl ServerConfig {
@@ -131,6 +140,8 @@ impl ServerConfig {
                 || repository.url.len() > 8 * 1024
                 || repository.url.contains(['\0', '\r', '\n'])
                 || !valid_duration(&repository.keep_within)
+                || !(MIN_MAINTENANCE_TIMEOUT_SECONDS..=MAX_MAINTENANCE_TIMEOUT_SECONDS)
+                    .contains(&repository.maintenance_timeout_seconds)
                 || repository
                     .max_repack_size
                     .as_deref()

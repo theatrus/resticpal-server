@@ -3,6 +3,7 @@ use std::env;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -50,7 +51,23 @@ pub fn run(repository: &RepositoryConfig) -> Result<MaintenanceResult, Maintenan
     let stderr = child.stderr.take().ok_or(MaintenanceError::MissingPipe)?;
     let stdout_thread = thread::spawn(move || read_bounded(stdout));
     let stderr_thread = thread::spawn(move || read_bounded(stderr));
-    let status = child.wait()?;
+    let timeout = Duration::from_secs(repository.maintenance_timeout_seconds);
+    let status = match wait_with_timeout(&mut child, timeout)? {
+        Some(status) => status,
+        None => {
+            // A hung restic (stalled backend, stale lock) would otherwise keep
+            // the job row active forever and block all future maintenance for
+            // this repository. Kill it and record a stable timeout code.
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Ok(MaintenanceResult {
+                succeeded: false,
+                code: "restic_timeout".to_owned(),
+            });
+        }
+    };
     let _stdout = stdout_thread
         .join()
         .map_err(|_| MaintenanceError::OutputThread)?;
@@ -71,6 +88,29 @@ pub fn run(repository: &RepositoryConfig) -> Result<MaintenanceResult, Maintenan
         succeeded: status.success(),
         code,
     })
+}
+
+/// Waits for the child to exit, returning `None` if `timeout` elapses first.
+///
+/// Restic has no built-in wall-clock limit, so a stalled backend or a stale
+/// repository lock could otherwise block the job runner forever. Polling keeps
+/// the dependency surface minimal; the interval is short relative to any real
+/// maintenance run.
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<Option<std::process::ExitStatus>, MaintenanceError> {
+    const POLL_INTERVAL: Duration = Duration::from_millis(200);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
 }
 
 fn safe_process_environment() -> BTreeMap<String, std::ffi::OsString> {

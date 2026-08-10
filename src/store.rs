@@ -67,6 +67,17 @@ impl Store {
              ON maintenance_jobs(repository_id)
              WHERE state IN ('queued', 'running');",
         )?;
+        // A single server process owns the job runner, so any queued/running row
+        // present at startup belongs to a run that was interrupted by a crash or
+        // restart. Leaving it in place would keep the partial-unique index
+        // permanently occupied and make every future maintenance request for
+        // that repository return 409. Fail the stale rows so retention recovers.
+        connection.execute(
+            "UPDATE maintenance_jobs
+             SET state = 'failed', completed_at = ?1, result_code = 'interrupted'
+             WHERE state IN ('queued', 'running')",
+            params![Utc::now().to_rfc3339()],
+        )?;
         Ok(store)
     }
 
@@ -348,6 +359,31 @@ mod tests {
                 .state,
             "succeeded"
         );
+    }
+
+    #[test]
+    fn reopening_the_store_clears_an_interrupted_maintenance_job() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let database = temporary.path().join("state.db");
+        let id = {
+            let store = Store::open(&database).expect("store");
+            let id = store.create_maintenance_job("primary").expect("create job");
+            store.mark_job_running(id).expect("start job");
+            id
+        };
+
+        // Simulate a restart: a fresh open must not leave the crashed job active.
+        let store = Store::open(&database).expect("reopen store");
+        let recovered = store
+            .maintenance_job(id)
+            .expect("load job")
+            .expect("job persists");
+        assert_eq!(recovered.state, "failed");
+        assert_eq!(recovered.result_code.as_deref(), Some("interrupted"));
+        // The partial unique index is free again, so new work can be queued.
+        store
+            .create_maintenance_job("primary")
+            .expect("queue after recovery");
     }
 
     #[test]
