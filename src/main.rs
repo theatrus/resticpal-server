@@ -237,7 +237,10 @@ async fn manifest(
     headers: HeaderMap,
 ) -> Result<Json<contracts::SignedManifestEnvelope>, ApiError> {
     let device = state.config.device(&device_id).ok_or(ApiError::NotFound)?;
-    if authorize_device(&state, &headers, &device_id)?.is_none() {
+    if authorize_device(&state, &headers, &device_id)
+        .await?
+        .is_none()
+    {
         return Err(ApiError::Unauthorized);
     }
     let policy = read_json_bounded(&device.policy_path, MAX_POLICY_BYTES)?;
@@ -257,7 +260,7 @@ async fn record_status(
     Json(report): Json<DeviceStatusReport>,
 ) -> Result<StatusCode, ApiError> {
     report.validate()?;
-    let authorization = authorize_device(&state, &headers, &report.device_id)?;
+    let authorization = authorize_device(&state, &headers, &report.device_id).await?;
     if authorization.is_none() {
         return Err(ApiError::Unauthorized);
     }
@@ -345,7 +348,7 @@ fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> 
     }
 }
 
-fn authorize_device(
+async fn authorize_device(
     state: &AppState,
     headers: &HeaderMap,
     device_id: &str,
@@ -361,7 +364,14 @@ fn authorize_device(
     {
         return Ok(Some(DeviceAuthorization::Static));
     }
-    let Some((current, previous)) = state.store.enrolled_token_hashes(device_id)? else {
+    // SQLite access is blocking; keep it off the async runtime worker so a busy
+    // database cannot stall unrelated requests (this path runs for every
+    // manifest fetch and status post, authenticated or not).
+    let store = state.store.clone();
+    let lookup_device_id = device_id.to_owned();
+    let Some((current, previous)) =
+        tokio::task::spawn_blocking(move || store.enrolled_token_hashes(&lookup_device_id)).await??
+    else {
         return Ok(None);
     };
     if auth::bearer_matches(headers, &current) {
