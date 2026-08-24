@@ -1,0 +1,266 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://resticpal.com/schemas/managed-policy-v2.json",
+  "title": "resticpal managed policy v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "revision"],
+  "properties": {
+    "schema_version": { "const": 2 },
+    "revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^(?=.*[^\\s])[^\\u0000\\r\\n]+$"
+    },
+    "backup": { "$ref": "#/$defs/managedBackup" },
+    "repository": { "$ref": "#/$defs/managedRepository" },
+    "schedule": { "$ref": "#/$defs/managedSchedule" },
+    "retention": { "$ref": "#/$defs/managedRetention" },
+    "updates": { "$ref": "#/$defs/managedUpdates" }
+  },
+  "$defs": {
+    "managedBackup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "paths": { "$ref": "#/$defs/managedPaths" },
+        "exclusions": { "$ref": "#/$defs/managedExclusions" }
+      }
+    },
+    "managedRepository": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "display_name": { "$ref": "#/$defs/managedDisplayName" },
+        "url": { "$ref": "#/$defs/managedRepositoryUrl" },
+        "mode": { "$ref": "#/$defs/managedRepositoryMode" },
+        "options": { "$ref": "#/$defs/managedRepositoryOptions" },
+        "secret_refs": { "$ref": "#/$defs/managedSecretReferences" }
+      }
+    },
+    "managedSchedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "interval_hours": { "$ref": "#/$defs/managedIntervalHours" },
+        "wake_grace_seconds": { "$ref": "#/$defs/managedWakeGraceSeconds" },
+        "wake_lock_timeout_seconds": { "$ref": "#/$defs/managedWakeLockTimeoutSeconds" },
+        "allow_on_battery": { "$ref": "#/$defs/managedBoolean" },
+        "allow_metered_network": { "$ref": "#/$defs/managedBoolean" }
+      }
+    },
+    "managedRetention": {
+      "type": "object",
+      "additionalProperties": false,
+      "not": {
+        "required": ["daily", "weekly", "monthly", "yearly"],
+        "properties": {
+          "daily": { "properties": { "value": { "const": 0 } } },
+          "weekly": { "properties": { "value": { "const": 0 } } },
+          "monthly": { "properties": { "value": { "const": 0 } } },
+          "yearly": { "properties": { "value": { "const": 0 } } }
+        }
+      },
+      "properties": {
+        "daily": { "$ref": "#/$defs/managedRetentionCount" },
+        "weekly": { "$ref": "#/$defs/managedRetentionCount" },
+        "monthly": { "$ref": "#/$defs/managedRetentionCount" },
+        "yearly": { "$ref": "#/$defs/managedRetentionCount" },
+        "prune_interval_days": { "$ref": "#/$defs/managedPruneInterval" }
+      }
+    },
+    "managedUpdates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "automatic_install": { "$ref": "#/$defs/managedBoolean" }
+      }
+    },
+    "managedBoolean": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": { "type": "boolean" },
+        "locked": { "type": "boolean", "default": false }
+      }
+    },
+    "managedPaths": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 32767,
+            "pattern": "^(?:[A-Za-z]:[\\\\/]|(?:\\\\\\\\|//)[^\\\\/]+[\\\\/][^\\\\/]+)[^\\u0000]*$"
+          }
+        },
+        "locked": { "type": "boolean", "default": false }
+      }
+    },
+    "managedExclusions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": {
+          "type": "array",
+          "maxItems": 512,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "pattern": "^[^\\u0000\\r\\n]+$"
+          }
+        },
+        "locked": { "type": "boolean", "default": false }
+      }
+    },
+    "managedDisplayName": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?=.*[^\\s])[^\\u0000\\r\\n]+$"
+            }
+          ]
+        },
+        "locked": { "type": "boolean", "default": false }
+      }
+    },
+    "managedRepositoryUrl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 8192,
+              "pattern": "^(?=.*[^\\s])[^\\u0000\\r\\n]+$"
+            }
+          ]
+        },
+        "locked": { "type": "boolean", "default": false }
+      }
+    },
+    "managedRepositoryMode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": { "enum": ["standard", "append_only"] },
+        "locked": { "type": "boolean", "default": false }
+      }
+    },
+    "managedRepositoryOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": {
+          "type": "object",
+          "maxProperties": 64,
+          "propertyNames": { "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 4096,
+            "pattern": "^[^\\u0000\\r\\n]*$"
+          }
+        },
+        "locked": { "type": "boolean", "default": false }
+      }
+    },
+    "managedSecretReferences": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": {
+          "type": "object",
+          "maxProperties": 8,
+          "propertyNames": {
+            "enum": [
+              "RESTIC_PASSWORD",
+              "AWS_ACCESS_KEY_ID",
+              "AWS_SECRET_ACCESS_KEY",
+              "AWS_SESSION_TOKEN",
+              "AZURE_ACCOUNT_KEY",
+              "B2_ACCOUNT_KEY",
+              "GOOGLE_APPLICATION_CREDENTIALS",
+              "RCLONE_CONFIG_PASS"
+            ]
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9-]+$"
+          }
+        },
+        "locked": { "type": "boolean", "default": false }
+      }
+    },
+    "managedIntervalHours": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": { "type": "integer", "minimum": 1, "maximum": 8760 },
+        "locked": { "type": "boolean", "default": false }
+      }
+    },
+    "managedWakeGraceSeconds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": { "type": "integer", "minimum": 0, "maximum": 86400 },
+        "locked": { "type": "boolean", "default": false }
+      }
+    },
+    "managedWakeLockTimeoutSeconds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": { "type": "integer", "minimum": 1, "maximum": 86400 },
+        "locked": { "type": "boolean", "default": false }
+      }
+    },
+    "managedRetentionCount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "locked": { "type": "boolean", "default": false }
+      }
+    },
+    "managedPruneInterval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": { "type": "integer", "minimum": 1, "maximum": 365 },
+        "locked": { "type": "boolean", "default": false }
+      }
+    }
+  }
+}

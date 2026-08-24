@@ -9,7 +9,9 @@ admin_token_sha256 = "0000000000000000000000000000000000000000000000000000000000
 [[devices]]
 id = "example-laptop"
 policy_path = "policies/example-laptop.json"
-sequence = 1
+sequence = 2
+# The checked-in example policy uses managed-policy schema v2. Clients through
+# resticpal 1.0.6 support only schema v1, so upgrade them before serving it.
 
 [[enrollments]]
 id = "example-laptop-setup-1"

@@ -174,6 +174,13 @@ async fn enroll(
         .device(&enrollment.device_id)
         .ok_or(ApiError::NotFound)?;
     let policy = read_json_bounded(&device.policy_path, MAX_POLICY_BYTES)?;
+    if policy_contains_repository_secret_references(&policy) {
+        return Err(ApiError::EnrollmentPolicyContainsSecretReferences);
+    }
+    let policy_schema_version = policy
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
     let manifest = sign_policy(
         policy,
         device.sequence,
@@ -181,6 +188,9 @@ async fn enroll(
         &state.signing_key,
         Utc::now(),
     )?;
+    if !client_supports_managed_policy(&request.app_version, policy_schema_version) {
+        return Err(ApiError::UpgradeRequired);
+    }
     let (manifest_url, status_url) = management_urls(&state.config, &device.id)?;
     let mut token_bytes = Zeroizing::new([0_u8; 32]);
     getrandom::fill(token_bytes.as_mut()).map_err(|_| ApiError::Random)?;
@@ -370,7 +380,8 @@ async fn authorize_device(
     let store = state.store.clone();
     let lookup_device_id = device_id.to_owned();
     let Some((current, previous)) =
-        tokio::task::spawn_blocking(move || store.enrolled_token_hashes(&lookup_device_id)).await??
+        tokio::task::spawn_blocking(move || store.enrolled_token_hashes(&lookup_device_id))
+            .await??
     else {
         return Ok(None);
     };
@@ -406,6 +417,34 @@ fn management_urls(config: &ServerConfig, device_id: &str) -> Result<(String, St
         .join("v1/status")
         .map_err(|_| ApiError::MissingPublicBaseUrl)?;
     Ok((manifest.to_string(), status.to_string()))
+}
+
+fn client_supports_managed_policy(app_version: &str, policy_schema_version: u64) -> bool {
+    if policy_schema_version <= 1 {
+        return true;
+    }
+    if policy_schema_version != u64::from(contracts::MANAGED_POLICY_SCHEMA_VERSION) {
+        return false;
+    }
+
+    parse_product_version(app_version).is_some_and(|version| version >= (1, 0, 7))
+}
+
+fn policy_contains_repository_secret_references(policy: &Value) -> bool {
+    policy
+        .get("repository")
+        .and_then(Value::as_object)
+        .is_some_and(|repository| repository.contains_key("secret_refs"))
+}
+
+fn parse_product_version(value: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = value.split('.');
+    let version = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    parts.next().is_none().then_some(version)
 }
 
 fn print_bootstrap_url(config_path: &Path, enrollment_id: &str) -> Result<(), ServerError> {
@@ -488,6 +527,10 @@ enum ApiError {
     Conflict,
     #[error("enrollment is expired or already consumed")]
     Gone,
+    #[error("the client must be upgraded before enrolling into this policy schema")]
+    UpgradeRequired,
+    #[error("enrollment policies must receive repository secrets through the sealed bundle")]
+    EnrollmentPolicyContainsSecretReferences,
     #[error("payload exceeds the size limit")]
     PayloadTooLarge,
     #[error("public management URL is unavailable")]
@@ -521,6 +564,8 @@ impl IntoResponse for ApiError {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict => StatusCode::CONFLICT,
             Self::Gone => StatusCode::GONE,
+            Self::UpgradeRequired => StatusCode::UPGRADE_REQUIRED,
+            Self::EnrollmentPolicyContainsSecretReferences => StatusCode::BAD_REQUEST,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Contract(_) | Self::Json(_) => StatusCode::BAD_REQUEST,
             Self::Store(_)
@@ -588,8 +633,11 @@ mod tests {
     async fn signed_manifest_and_status_round_trip_through_the_api() {
         let temporary = tempfile::tempdir().expect("tempdir");
         let policy_path = temporary.path().join("policy.json");
-        std::fs::write(&policy_path, br#"{"schema_version":1,"revision":"e2e-1"}"#)
-            .expect("write policy");
+        std::fs::write(
+            &policy_path,
+            br#"{"schema_version":2,"revision":"e2e-2","updates":{"automatic_install":{"value":true,"locked":true}}}"#,
+        )
+        .expect("write policy");
         let config = ServerConfig {
             listen: "127.0.0.1:0".parse().expect("listen address"),
             public_base_url: Some("http://127.0.0.1:9999/".to_owned()),
@@ -599,7 +647,7 @@ mod tests {
             devices: vec![DeviceConfig {
                 id: "laptop-1".to_owned(),
                 token_sha256: Some(auth::token_sha256(b"device-token")),
-                policy_path,
+                policy_path: policy_path.clone(),
                 sequence: 7,
             }],
             enrollments: Vec::new(),
@@ -630,13 +678,28 @@ mod tests {
         )
         .expect("manifest envelope");
         assert_eq!(manifest.algorithm, "ed25519");
+        let payload: contracts::ManifestPayload = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(&manifest.payload)
+                .expect("manifest payload encoding"),
+        )
+        .expect("manifest payload");
+        assert_eq!(payload.policy["schema_version"], 2);
+        assert_eq!(
+            payload.policy["updates"]["automatic_install"]["value"],
+            true
+        );
+        assert_eq!(
+            payload.policy["updates"]["automatic_install"]["locked"],
+            true
+        );
 
         let now = Utc::now();
         let report = json!({
             "schema_version": 1,
             "device_id": "laptop-1",
             "hostname": "E2E-LAPTOP",
-            "app_version": "0.1.0",
+            "app_version": "1.0.7",
             "architecture": "x86_64",
             "reported_at": now,
             "status": {
@@ -647,7 +710,7 @@ mod tests {
                 "next_deadline": null,
                 "repository_display_name": "Primary",
                 "repository_mode": "append_only",
-                "managed_revision": "e2e-1"
+                "managed_revision": "e2e-2"
             }
         });
         let report_response = app
@@ -691,7 +754,7 @@ mod tests {
         let policy_path = temporary.path().join("policy.json");
         std::fs::write(
             &policy_path,
-            br#"{"schema_version":1,"revision":"enrolled-1"}"#,
+            br#"{"schema_version":2,"revision":"enrolled-2","updates":{"automatic_install":{"value":true,"locked":true}}}"#,
         )
         .expect("write policy");
         let config = ServerConfig {
@@ -703,7 +766,7 @@ mod tests {
             devices: vec![DeviceConfig {
                 id: "new-laptop".to_owned(),
                 token_sha256: None,
-                policy_path,
+                policy_path: policy_path.clone(),
                 sequence: 3,
             }],
             enrollments: vec![EnrollmentConfig {
@@ -724,14 +787,65 @@ mod tests {
         let device_private = StaticSecret::from([23_u8; 32]);
         let device_public = PublicKey::from(&device_private);
         let request_nonce = [29_u8; 32];
-        let request_body = contracts::EnrollmentRequest {
+        let mut request_body = contracts::EnrollmentRequest {
             schema_version: contracts::SCHEMA_VERSION,
             device_public_key: URL_SAFE_NO_PAD.encode(device_public.as_bytes()),
             request_nonce: URL_SAFE_NO_PAD.encode(request_nonce),
             hostname: "NEW-LAPTOP".to_owned(),
-            app_version: "0.1.0".to_owned(),
+            app_version: "1.0.6".to_owned(),
             architecture: "x86_64".to_owned(),
         };
+
+        let unsupported_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/enroll/setup-1")
+                    .header(header::AUTHORIZATION, "Bearer one-time-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&request_body).expect("unsupported request body"),
+                    ))
+                    .expect("unsupported enrollment request"),
+            )
+            .await
+            .expect("unsupported enrollment response");
+        assert_eq!(unsupported_response.status(), StatusCode::UPGRADE_REQUIRED);
+
+        // Capability rejection happens before the one-time enrollment is
+        // consumed, so the upgraded client can use the same bootstrap URL.
+        request_body.app_version = "1.0.7".to_owned();
+        std::fs::write(
+            &policy_path,
+            br#"{"schema_version":2,"revision":"unsafe-enrollment","repository":{"secret_refs":{"value":{"RESTIC_PASSWORD":"client-local-reference"}}}}"#,
+        )
+        .expect("write unsafe enrollment policy");
+        let unsafe_policy_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/enroll/setup-1")
+                    .header(header::AUTHORIZATION, "Bearer one-time-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&request_body).expect("unsafe-policy request body"),
+                    ))
+                    .expect("unsafe-policy enrollment request"),
+            )
+            .await
+            .expect("unsafe-policy enrollment response");
+        assert_eq!(unsafe_policy_response.status(), StatusCode::BAD_REQUEST);
+
+        // This compatibility failure is also pre-consumption. Repository
+        // credentials are supplied only through the encrypted enrollment
+        // bundle, never as client-local references in initial policy.
+        std::fs::write(
+            &policy_path,
+            br#"{"schema_version":2,"revision":"enrolled-2","updates":{"automatic_install":{"value":true,"locked":true}}}"#,
+        )
+        .expect("restore compatible enrollment policy");
 
         let enrollment_response = app
             .clone()
@@ -828,7 +942,7 @@ mod tests {
                 "next_deadline": null,
                 "repository_display_name": null,
                 "repository_mode": "append_only",
-                "managed_revision": "enrolled-1"
+                "managed_revision": "enrolled-2"
             }
         });
         let status_response = app
