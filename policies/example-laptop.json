@@ -1,6 +1,6 @@
 {
-  "schema_version": 1,
-  "revision": "example-laptop-1",
+  "schema_version": 2,
+  "revision": "example-laptop-2",
   "repository": {
     "mode": {
       "value": "append_only",
@@ -11,6 +11,12 @@
     "interval_hours": {
       "value": 24,
       "locked": false
+    }
+  },
+  "updates": {
+    "automatic_install": {
+      "value": true,
+      "locked": true
     }
   }
 }
