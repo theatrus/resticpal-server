@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "sequence": 2,
+  "sequence": 3,
   "issued_at": "2026-08-09T00:00:00Z",
   "expires_at": null,
   "policy": {
-    "schema_version": 2,
-    "revision": "plain-file-example-2",
+    "schema_version": 3,
+    "revision": "plain-file-example-3",
     "repository": {
       "mode": {
         "value": "append_only",
@@ -20,6 +20,12 @@
     },
     "updates": {
       "automatic_install": {
+        "value": true,
+        "locked": true
+      }
+    },
+    "restore": {
+      "enabled": {
         "value": true,
         "locked": true
       }

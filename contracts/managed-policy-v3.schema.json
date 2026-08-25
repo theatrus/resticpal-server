@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://resticpal.com/schemas/managed-policy-v3.json",
+  "title": "resticpal managed policy v3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "revision"],
+  "properties": {
+    "schema_version": { "const": 3 },
+    "revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^(?=.*[^\\s])[^\\u0000\\r\\n]+$"
+    },
+    "backup": {
+      "$ref": "managed-policy-v2.json#/$defs/managedBackup"
+    },
+    "repository": {
+      "$ref": "managed-policy-v2.json#/$defs/managedRepository"
+    },
+    "schedule": {
+      "$ref": "managed-policy-v2.json#/$defs/managedSchedule"
+    },
+    "retention": {
+      "$ref": "managed-policy-v2.json#/$defs/managedRetention"
+    },
+    "updates": {
+      "$ref": "managed-policy-v2.json#/$defs/managedUpdates"
+    },
+    "restore": { "$ref": "#/$defs/managedRestore" }
+  },
+  "$defs": {
+    "managedRestore": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "$ref": "managed-policy-v2.json#/$defs/managedBoolean"
+        }
+      }
+    }
+  }
+}

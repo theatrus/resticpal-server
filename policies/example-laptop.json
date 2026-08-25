@@ -1,6 +1,6 @@
 {
-  "schema_version": 2,
-  "revision": "example-laptop-2",
+  "schema_version": 3,
+  "revision": "example-laptop-3",
   "repository": {
     "mode": {
       "value": "append_only",
@@ -15,6 +15,12 @@
   },
   "updates": {
     "automatic_install": {
+      "value": true,
+      "locked": true
+    }
+  },
+  "restore": {
+    "enabled": {
       "value": true,
       "locked": true
     }

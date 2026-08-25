@@ -15,8 +15,25 @@ use x25519_dalek::{EphemeralSecret, PublicKey};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const MANAGED_POLICY_SCHEMA_VERSION: u32 = 2;
+pub const MANAGED_POLICY_SCHEMA_VERSION: u32 = 3;
+pub const UPDATE_MANAGED_POLICY_SCHEMA_VERSION: u32 = 2;
 const LEGACY_MANAGED_POLICY_SCHEMA_VERSION: u32 = 1;
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedPolicyV1 {
+    schema_version: u32,
+    revision: String,
+    #[serde(default)]
+    backup: ManagedBackupPolicyV2,
+    #[serde(default)]
+    repository: ManagedRepositoryPolicyV2,
+    #[serde(default)]
+    schedule: ManagedSchedulePolicyV2,
+    #[serde(default)]
+    retention: ManagedRetentionPolicyV2,
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
@@ -34,6 +51,26 @@ struct ManagedPolicyV2 {
     retention: ManagedRetentionPolicyV2,
     #[serde(default)]
     updates: ManagedUpdatePolicyV2,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedPolicyV3 {
+    schema_version: u32,
+    revision: String,
+    #[serde(default)]
+    backup: ManagedBackupPolicyV2,
+    #[serde(default)]
+    repository: ManagedRepositoryPolicyV2,
+    #[serde(default)]
+    schedule: ManagedSchedulePolicyV2,
+    #[serde(default)]
+    retention: ManagedRetentionPolicyV2,
+    #[serde(default)]
+    updates: ManagedUpdatePolicyV2,
+    #[serde(default)]
+    restore: ManagedRestorePolicyV3,
 }
 
 #[allow(dead_code)]
@@ -85,6 +122,23 @@ struct ManagedUpdatePolicyV2 {
 }
 
 #[allow(dead_code)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ManagedRestorePolicyV3 {
+    #[serde(default, deserialize_with = "deserialize_managed_restore_enabled")]
+    enabled: Option<ManagedValue<bool>>,
+}
+
+fn deserialize_managed_restore_enabled<'de, D>(
+    deserializer: D,
+) -> Result<Option<ManagedValue<bool>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    ManagedValue::<bool>::deserialize(deserializer).map(Some)
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManagedValue<T> {
@@ -114,7 +168,29 @@ enum SecretEnvironmentVariable {
     RcloneConfigPassword,
 }
 
+impl ManagedPolicyV1 {
+    fn validate(&self) -> bool {
+        self.schema_version == LEGACY_MANAGED_POLICY_SCHEMA_VERSION
+            && valid_text(&self.revision, 256)
+            && self.backup.validate()
+            && self.repository.validate()
+            && self.schedule.validate()
+            && self.retention.validate()
+    }
+}
+
 impl ManagedPolicyV2 {
+    fn validate(&self) -> bool {
+        self.schema_version == UPDATE_MANAGED_POLICY_SCHEMA_VERSION
+            && valid_text(&self.revision, 256)
+            && self.backup.validate()
+            && self.repository.validate()
+            && self.schedule.validate()
+            && self.retention.validate()
+    }
+}
+
+impl ManagedPolicyV3 {
     fn validate(&self) -> bool {
         self.schema_version == MANAGED_POLICY_SCHEMA_VERSION
             && valid_text(&self.revision, 256)
@@ -595,17 +671,27 @@ fn validate_policy(policy: &Value) -> Result<(), ContractError> {
 
     match schema_version {
         value if value == u64::from(LEGACY_MANAGED_POLICY_SCHEMA_VERSION) => {
-            // Schema v1 is frozen. In particular, keeping the updates member
-            // out of v1 prevents older clients with strict unknown-field
-            // handling from rejecting an otherwise valid policy.
-            if object.contains_key("updates") {
-                Err(ContractError::InvalidPolicy)
-            } else {
+            // v1 is frozen and must reject every unknown top-level or nested
+            // field exactly as its strict Windows clients do.
+            let parsed: ManagedPolicyV1 =
+                serde_json::from_value(policy.clone()).map_err(|_| ContractError::InvalidPolicy)?;
+            if parsed.validate() {
                 Ok(())
+            } else {
+                Err(ContractError::InvalidPolicy)
+            }
+        }
+        value if value == u64::from(UPDATE_MANAGED_POLICY_SCHEMA_VERSION) => {
+            let parsed: ManagedPolicyV2 =
+                serde_json::from_value(policy.clone()).map_err(|_| ContractError::InvalidPolicy)?;
+            if parsed.validate() {
+                Ok(())
+            } else {
+                Err(ContractError::InvalidPolicy)
             }
         }
         value if value == u64::from(MANAGED_POLICY_SCHEMA_VERSION) => {
-            let parsed: ManagedPolicyV2 =
+            let parsed: ManagedPolicyV3 =
                 serde_json::from_value(policy.clone()).map_err(|_| ContractError::InvalidPolicy)?;
             if parsed.validate() {
                 Ok(())
@@ -710,11 +796,39 @@ mod tests {
     }
 
     #[test]
+    fn legacy_policy_rejects_unknown_and_malformed_fields() {
+        for policy in [
+            json!({
+                "schema_version": 1,
+                "revision": "unknown-top-level",
+                "run_this_command": "never"
+            }),
+            json!({
+                "schema_version": 1,
+                "revision": "unknown-nested",
+                "schedule": { "future_setting": { "value": true } }
+            }),
+            json!({
+                "schema_version": 1,
+                "revision": "malformed-schedule",
+                "schedule": { "interval_hours": { "value": 0 } }
+            }),
+            json!({
+                "schema_version": 1,
+                "revision": "restore-smuggled",
+                "restore": null
+            }),
+        ] {
+            assert!(matches!(sign(policy), Err(ContractError::InvalidPolicy)));
+        }
+    }
+
+    #[test]
     fn schema_v2_accepts_locked_or_recommended_automatic_install() {
         for locked in [false, true] {
             assert!(
                 sign(json!({
-                    "schema_version": MANAGED_POLICY_SCHEMA_VERSION,
+                    "schema_version": UPDATE_MANAGED_POLICY_SCHEMA_VERSION,
                     "revision": format!("automatic-updates-{locked}"),
                     "updates": {
                         "automatic_install": {
@@ -737,7 +851,7 @@ mod tests {
         ] {
             assert!(matches!(
                 sign(json!({
-                    "schema_version": MANAGED_POLICY_SCHEMA_VERSION,
+                    "schema_version": UPDATE_MANAGED_POLICY_SCHEMA_VERSION,
                     "revision": "invalid-updates",
                     "updates": updates
                 })),
@@ -862,7 +976,7 @@ mod tests {
     fn schema_v2_rejects_unknown_top_level_fields() {
         assert!(matches!(
             sign(json!({
-                "schema_version": MANAGED_POLICY_SCHEMA_VERSION,
+                "schema_version": UPDATE_MANAGED_POLICY_SCHEMA_VERSION,
                 "revision": "unknown-field",
                 "updates": {},
                 "run_this_command": "never"
@@ -879,7 +993,7 @@ mod tests {
 
         assert_eq!(
             schema["properties"]["schema_version"]["const"],
-            MANAGED_POLICY_SCHEMA_VERSION
+            UPDATE_MANAGED_POLICY_SCHEMA_VERSION
         );
         assert_eq!(
             schema["properties"]["updates"]["$ref"],
@@ -888,16 +1002,138 @@ mod tests {
     }
 
     #[test]
-    fn checked_in_signed_and_plain_examples_use_valid_v2_policy() {
+    fn schema_v2_is_frozen_and_cannot_smuggle_restore() {
+        for restore in [
+            Value::Null,
+            json!({}),
+            json!({ "enabled": { "value": true, "locked": true } }),
+        ] {
+            assert!(matches!(
+                sign(json!({
+                    "schema_version": UPDATE_MANAGED_POLICY_SCHEMA_VERSION,
+                    "revision": "frozen-v2",
+                    "restore": restore
+                })),
+                Err(ContractError::InvalidPolicy)
+            ));
+        }
+    }
+
+    #[test]
+    fn schema_v3_accepts_locked_recommended_or_omitted_restore() {
+        for locked in [false, true] {
+            assert!(
+                sign(json!({
+                    "schema_version": MANAGED_POLICY_SCHEMA_VERSION,
+                    "revision": format!("restore-{locked}"),
+                    "updates": { "automatic_install": { "value": true } },
+                    "restore": {
+                        "enabled": { "value": true, "locked": locked }
+                    }
+                }))
+                .is_ok()
+            );
+        }
+        assert!(
+            sign(json!({
+                "schema_version": MANAGED_POLICY_SCHEMA_VERSION,
+                "revision": "restore-denied-by-default"
+            }))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn schema_v3_rejects_unknown_or_malformed_restore() {
+        for restore in [
+            Value::Null,
+            json!({ "enabled": null }),
+            json!({ "enabled": { "value": "yes" } }),
+            json!({ "enabled": { "value": true, "future": true } }),
+            json!({ "future_restore_mode": { "value": true } }),
+        ] {
+            assert!(matches!(
+                sign(json!({
+                    "schema_version": MANAGED_POLICY_SCHEMA_VERSION,
+                    "revision": "invalid-restore",
+                    "restore": restore
+                })),
+                Err(ContractError::InvalidPolicy)
+            ));
+        }
+        assert!(matches!(
+            sign(json!({
+                "schema_version": MANAGED_POLICY_SCHEMA_VERSION,
+                "revision": "unknown-field",
+                "restore": {},
+                "run_this_command": "never"
+            })),
+            Err(ContractError::InvalidPolicy)
+        ));
+    }
+
+    #[test]
+    fn checked_in_schema_describes_the_v3_restore_contract() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../contracts/managed-policy-v3.schema.json"))
+                .expect("managed policy schema is valid JSON");
+
+        assert_eq!(
+            schema["properties"]["schema_version"]["const"],
+            MANAGED_POLICY_SCHEMA_VERSION
+        );
+        assert_eq!(
+            schema["properties"]["restore"]["$ref"],
+            "#/$defs/managedRestore"
+        );
+        assert_eq!(
+            schema["$defs"]["managedRestore"]["properties"]["enabled"]["$ref"],
+            "managed-policy-v2.json#/$defs/managedBoolean"
+        );
+
+        let previous_schema: Value =
+            serde_json::from_str(include_str!("../contracts/managed-policy-v2.schema.json"))
+                .expect("frozen managed policy schema is valid JSON");
+        let previous_id = previous_schema["$id"]
+            .as_str()
+            .expect("frozen managed policy schema declares its canonical identifier");
+        for section in ["backup", "repository", "schedule", "retention", "updates"] {
+            let reference = schema["properties"][section]["$ref"]
+                .as_str()
+                .expect("managed section refers to the frozen schema");
+            assert!(
+                previous_id.ends_with(
+                    reference
+                        .split('#')
+                        .next()
+                        .expect("schema reference contains a document identifier")
+                ),
+                "v3 {section} reference must resolve to the frozen v2 schema's canonical identifier"
+            );
+        }
+    }
+
+    #[test]
+    fn checked_in_signed_and_plain_examples_use_valid_v3_policy() {
         let signed_policy: Value =
             serde_json::from_str(include_str!("../policies/example-laptop.json"))
                 .expect("signed policy example is valid JSON");
+        assert_eq!(
+            signed_policy["schema_version"],
+            MANAGED_POLICY_SCHEMA_VERSION
+        );
+        assert_eq!(signed_policy["restore"]["enabled"]["value"], true);
         assert!(sign(signed_policy).is_ok());
 
         let plain_manifest: ManifestPayload =
             serde_json::from_str(include_str!("../examples/plain-manifest.json"))
                 .expect("plain manifest example is valid JSON");
         assert_eq!(plain_manifest.schema_version, SCHEMA_VERSION);
+        assert_eq!(
+            plain_manifest.policy["schema_version"],
+            MANAGED_POLICY_SCHEMA_VERSION
+        );
+        assert_eq!(plain_manifest.policy["restore"]["enabled"]["value"], true);
         assert!(sign(plain_manifest.policy).is_ok());
     }
 }

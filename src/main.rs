@@ -423,11 +423,15 @@ fn client_supports_managed_policy(app_version: &str, policy_schema_version: u64)
     if policy_schema_version <= 1 {
         return true;
     }
-    if policy_schema_version != u64::from(contracts::MANAGED_POLICY_SCHEMA_VERSION) {
-        return false;
-    }
+    let minimum_version = match policy_schema_version {
+        version if version == u64::from(contracts::UPDATE_MANAGED_POLICY_SCHEMA_VERSION) => {
+            (1, 0, 7)
+        }
+        version if version == u64::from(contracts::MANAGED_POLICY_SCHEMA_VERSION) => (1, 0, 9),
+        _ => return false,
+    };
 
-    parse_product_version(app_version).is_some_and(|version| version >= (1, 0, 7))
+    parse_product_version(app_version).is_some_and(|version| version >= minimum_version)
 }
 
 fn policy_contains_repository_secret_references(policy: &Value) -> bool {
@@ -629,6 +633,21 @@ mod tests {
     use tower::ServiceExt;
     use x25519_dalek::{PublicKey, StaticSecret};
 
+    #[test]
+    fn managed_policy_enrollment_respects_client_schema_boundaries() {
+        for version in ["0.1.0", "1.0.6", "1.0.7", "1.0.8", "1.0.9"] {
+            assert!(client_supports_managed_policy(version, 1));
+        }
+        assert!(!client_supports_managed_policy("1.0.6", 2));
+        assert!(client_supports_managed_policy("1.0.7", 2));
+        assert!(client_supports_managed_policy("1.0.8", 2));
+        assert!(!client_supports_managed_policy("1.0.8", 3));
+        assert!(client_supports_managed_policy("1.0.9", 3));
+        assert!(client_supports_managed_policy("1.1.0", 3));
+        assert!(!client_supports_managed_policy("1.0.9-preview", 3));
+        assert!(!client_supports_managed_policy("1.0.9", 4));
+    }
+
     #[tokio::test]
     async fn signed_manifest_and_status_round_trip_through_the_api() {
         let temporary = tempfile::tempdir().expect("tempdir");
@@ -813,6 +832,35 @@ mod tests {
             .expect("unsupported enrollment response");
         assert_eq!(unsupported_response.status(), StatusCode::UPGRADE_REQUIRED);
 
+        // v3 also gates the new restore contract before token consumption;
+        // clients through v1.0.8 cannot deserialize its new policy member.
+        request_body.app_version = "1.0.8".to_owned();
+        std::fs::write(
+            &policy_path,
+            br#"{"schema_version":3,"revision":"enrolled-3","restore":{"enabled":{"value":true,"locked":true}}}"#,
+        )
+        .expect("write restore-enabled enrollment policy");
+        let unsupported_restore_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/enroll/setup-1")
+                    .header(header::AUTHORIZATION, "Bearer one-time-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&request_body)
+                            .expect("unsupported restore request body"),
+                    ))
+                    .expect("unsupported restore enrollment request"),
+            )
+            .await
+            .expect("unsupported restore enrollment response");
+        assert_eq!(
+            unsupported_restore_response.status(),
+            StatusCode::UPGRADE_REQUIRED
+        );
+
         // Capability rejection happens before the one-time enrollment is
         // consumed, so the upgraded client can use the same bootstrap URL.
         request_body.app_version = "1.0.7".to_owned();
@@ -840,12 +888,15 @@ mod tests {
 
         // This compatibility failure is also pre-consumption. Repository
         // credentials are supplied only through the encrypted enrollment
-        // bundle, never as client-local references in initial policy.
+        // bundle, never as client-local references in initial policy. The
+        // restore-capable client can now consume the same one-time token and
+        // receive both update and recovery policy in its signed v3 envelope.
+        request_body.app_version = "1.0.9".to_owned();
         std::fs::write(
             &policy_path,
-            br#"{"schema_version":2,"revision":"enrolled-2","updates":{"automatic_install":{"value":true,"locked":true}}}"#,
+            br#"{"schema_version":3,"revision":"enrolled-3","updates":{"automatic_install":{"value":true,"locked":true}},"restore":{"enabled":{"value":true,"locked":true}}}"#,
         )
-        .expect("restore compatible enrollment policy");
+        .expect("write compatible restore-enabled enrollment policy");
 
         let enrollment_response = app
             .clone()
@@ -888,6 +939,18 @@ mod tests {
         let payload: contracts::EnrollmentPayload =
             serde_json::from_slice(&payload_bytes).expect("enrollment payload");
         assert_eq!(payload.request_nonce, URL_SAFE_NO_PAD.encode(request_nonce));
+        let initial_manifest: contracts::ManifestPayload = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(&payload.initial_manifest.payload)
+                .expect("initial manifest payload encoding"),
+        )
+        .expect("initial restore-capable manifest");
+        assert_eq!(initial_manifest.policy["schema_version"], 3);
+        assert_eq!(initial_manifest.policy["restore"]["enabled"]["value"], true);
+        assert_eq!(
+            initial_manifest.policy["restore"]["enabled"]["locked"],
+            true
+        );
         let ephemeral_bytes: [u8; 32] = URL_SAFE_NO_PAD
             .decode(payload.secrets.ephemeral_public_key)
             .expect("ephemeral encoding")
@@ -942,7 +1005,7 @@ mod tests {
                 "next_deadline": null,
                 "repository_display_name": null,
                 "repository_mode": "append_only",
-                "managed_revision": "enrolled-2"
+                "managed_revision": "enrolled-3"
             }
         });
         let status_response = app

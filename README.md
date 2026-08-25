@@ -45,7 +45,7 @@ Store the printed private value in the environment named by `signing_key_env`; d
 
 Replace every all-zero token hash in the example before starting the server; those placeholders intentionally authenticate nothing.
 
-Each device policy file contains the same typed `ManagedPolicy` object consumed by resticpal. Increment that device's numeric `sequence` whenever policy changes; clients reject a lower sequence as a rollback. The complete managed-policy v2 contract is checked in as [`contracts/managed-policy-v2.schema.json`](contracts/managed-policy-v2.schema.json).
+Each device policy file contains the same typed `ManagedPolicy` object consumed by resticpal. Increment that device's numeric `sequence` whenever policy changes; clients reject a lower sequence as a rollback. The frozen managed-policy v2 contract is checked in as [`contracts/managed-policy-v2.schema.json`](contracts/managed-policy-v2.schema.json), and the restore-capable v3 contract is checked in as [`contracts/managed-policy-v3.schema.json`](contracts/managed-policy-v3.schema.json).
 
 Schema v2 can centrally enable prompt-free installation of independently signed resticpal releases:
 
@@ -64,9 +64,26 @@ Schema v2 can centrally enable prompt-free installation of independently signed 
 
 With `locked: true`, the effective value overrides the PC's local setting and its Settings toggle is read-only. With `locked: false`, it is a recommendation used only when the administrator has not made a local choice. Setting the value to `false` follows the same precedence rules and can centrally prohibit automatic installation when locked. The policy-signing key does not authorize application packages: clients still accept only the allowlisted official MSI location and require the separate pinned Ed25519 update signature before LocalSystem can install it.
 
-Managed-policy schema v1 is frozen and cannot contain an `updates` member. Resticpal clients through 1.0.6 reject that member as unknown, so deploy a client that supports schema v2 before advancing a device to a v2 policy. Keep that device on its existing v1 policy during the transition. If an older client attempts initial enrollment against v2, the server returns HTTP 426 before consuming the one-time enrollment token; the same bootstrap URL remains usable after the client is upgraded. The outer manifest and signed-envelope schemas remain v1 because their transport and signature formats did not change.
+Schema v3 additionally controls whether administrators may browse repository snapshots and restore their contents:
 
-Plain-file manifests use the same managed-policy contract, including `updates.automatic_install`; see [`examples/plain-manifest.json`](examples/plain-manifest.json). They still provide no enrollment or status reporting. Because a plain policy is unsigned, use HTTPS outside loopback. Even when such a policy enables automatic installation, it cannot replace the independently signed, official-host update package.
+```json
+{
+  "schema_version": 3,
+  "revision": "example-laptop-restore-1",
+  "restore": {
+    "enabled": {
+      "value": true,
+      "locked": true
+    }
+  }
+}
+```
+
+Managed clients deny restore by default unless a schema-v3 policy explicitly supplies `restore.enabled`. A locked value overrides local settings; an unlocked value acts as a recommendation and can be overridden by a local administrator. Restore is read-only with respect to the repository and does not grant the append-only client permission to prune, rewrite, forget, or delete backups.
+
+Managed-policy schemas v1 and v2 are frozen: v1 cannot contain `updates` or `restore`, and v2 cannot contain `restore`. Clients through 1.0.6 support only v1; versions 1.0.7 and 1.0.8 support v2; versions 1.0.9 and newer support v3. Upgrade each client before advancing that device's policy schema and retain its existing compatible policy during the transition. If an unsupported client attempts initial enrollment, the server returns HTTP 426 before consuming the one-time enrollment token; the same bootstrap URL remains usable after the client is upgraded. The outer manifest and signed-envelope schemas remain v1 because their transport and signature formats did not change.
+
+Plain-file manifests use the same managed-policy contract, including `updates.automatic_install` and `restore.enabled`; see [`examples/plain-manifest.json`](examples/plain-manifest.json). They still provide no enrollment or status reporting. Serve separate v2 and v3 URLs or cohorts while clients have mixed capabilities because a static file server cannot perform enrollment-time version gating. Because a plain policy is unsigned, use HTTPS outside loopback. Even when such a policy enables automatic installation, it cannot replace the independently signed, official-host update package.
 
 For an enrolled device, omit `devices.token_sha256` and add an `[[enrollments]]` record that points to it. The device policy must omit `repository.secret_refs`: those names refer to client-local credentials, while enrollment repository credentials come only from the encrypted `[enrollments.secret_env]` bundle. Generate a separate random one-time token, store only its hash in configuration, then create the URL without putting that token in the process command line:
 
